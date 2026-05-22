@@ -1,0 +1,756 @@
+<!DOCTYPE html>
+<!--
+================================================================================
+  Single-file in-browser KAR / MIDI karaoke player
+================================================================================
+
+WHAT IT DOES
+  Loads a .kar or .mid file from your disk, plays it through Web Audio using a
+  SoundFont synthesizer (spessasynth), and renders synchronized, syllable-by-
+  syllable highlighting lyrics ("wipe" effect).
+
+HOW TO RUN
+  Two options:
+
+  1. Double-click karaoke.html to open it in a modern browser
+     (Chrome, Edge, Firefox). This usually works because all dependencies are
+     loaded from CDNs over HTTPS (which support CORS), and file:// is treated
+     as a secure context.
+
+  2. If your browser blocks ES-module or AudioWorklet loading from file://
+     (some Firefox/Safari configurations do), serve the folder instead:
+
+         python -m http.server 8000
+
+     then open  http://localhost:8000/karaoke.html
+
+  In BOTH cases an AudioContext can only start after a user gesture, so audio
+  begins when you click "Play".
+
+WHAT YOU NEED
+  - A SoundFont (.sf2 or .sf3). This page does NOT bundle or auto-download one.
+    Pick your own with the "SoundFont" file button. A good, small, free GM
+    SoundFont is "GeneralUser GS" by S. Christian Collins (the one spessasynth
+    itself ships in its web demo). Search for "GeneralUser GS sf3" — the SF3
+    (compressed) variant is only a few MB. Any General-MIDI .sf2/.sf3 works.
+  - A .kar or .mid file. Real karaoke .kar files carry lyrics as MIDI meta
+    events; plain .mid files often have none (you'll still hear playback).
+
+SOUNDFONT NOTE
+  spessasynth's *web app* repo bundles GeneralUser GS, but the npm library
+  package (spessasynth_lib) does not, and there is no stable hot-link URL for
+  it, so we deliberately don't hardcode a download. Supply the file yourself.
+
+ENCODING
+  Old .kar files are frequently NOT UTF-8 (usually Windows-1252 / Latin-1,
+  occasionally Shift-JIS). Use the "Encoding" dropdown to switch if the lyrics
+  look garbled. Default is Windows-1252 (lossless for Western text). The change
+  is instant — no need to reload the file.
+
+KNOWN LIMITATIONS
+  - Some exotic .kar dialects place lyrics in unusual tracks; we read both
+    Lyric (0x05) and Text (0x01) meta events and split lines on "/" and "\".
+  - Highlight timing for the final syllable of a song is estimated (+0.5s).
+  - SMPTE-timecode MIDI files are uncommon for karaoke; tempo-map timing
+    assumes ticks-per-beat division (the normal case).
+
+LIBRARIES / API USED (auditable)
+  - spessasynth_lib @ 4.3.3  (audio: WorkletSynthesizer + Sequencer)
+      import { WorkletSynthesizer, Sequencer } from "spessasynth_lib"
+      ctx.audioWorklet.addModule(".../dist/spessasynth_processor.min.js")
+      synth = new WorkletSynthesizer(ctx)
+      synth.soundBankManager.addSoundBank(arrayBuffer, "main"); await synth.isReady
+      seq = new Sequencer(synth, { skipToFirstNoteOn:false })
+      seq.loadNewSongList([{ binary, fileName }]); seq.play(); seq.pause()
+      seq.currentTime (get/set), seq.duration, seq.paused
+  - midi-file @ 1.2.4  (lyric/tempo parsing: parseMidi)
+================================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KAR / MIDI Karaoke Player</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #c9d1d9;
+    --muted: #6e7681;
+    --accent: #58a6ff;
+    --hi: #ffd166;          /* sung (filled) syllable color */
+    --base: #5a6472;        /* unsung syllable color */
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    padding: 12px 18px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px 22px;
+    align-items: center;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; color: var(--text); }
+  .ctrl { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .ctrl label { color: var(--muted); white-space: nowrap; }
+  button {
+    background: #21262d; color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 14px; font-size: 13px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: #0d1117; border-color: var(--accent); font-weight: 600; }
+  select, input[type=file] { font-size: 12px; color: var(--text); }
+  select { background: #21262d; border: 1px solid var(--border); border-radius: 6px; padding: 5px; }
+  input[type=file]::file-selector-button {
+    background: #21262d; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; cursor: pointer; margin-right: 8px;
+  }
+
+  main {
+    flex: 1; display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    padding: 30px; gap: 24px; text-align: center; overflow: hidden;
+  }
+  #status { color: var(--muted); font-size: 14px; max-width: 640px; line-height: 1.5; }
+
+  #customPanel {
+    width: 100%; max-width: 760px; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 8px; text-align: left;
+  }
+  #customPanel summary { cursor: pointer; padding: 10px 14px; font-size: 14px; font-weight: 600; }
+  .custom-body { padding: 0 14px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .custom-body .hint { color: var(--muted); font-size: 12px; line-height: 1.5; margin: 0; }
+  #customLyrics {
+    width: 100%; background: #0d1117; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px; font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace;
+    resize: vertical;
+  }
+  .custom-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  #lyrics { width: 100%; max-width: 1100px; }
+  .line { line-height: 1.3; word-spacing: 2px; }
+  .line.current { font-size: clamp(28px, 5.5vw, 64px); font-weight: 700; min-height: 1.3em; }
+  .line.next { font-size: clamp(18px, 3vw, 34px); color: var(--muted); margin-top: 18px; min-height: 1.3em; }
+
+  /* Syllable "wipe": a left->right gradient clipped to the glyphs. */
+  .syl {
+    background-image: linear-gradient(to right, var(--hi) 50%, var(--base) 50%);
+    background-size: 200% 100%;
+    background-position: 100% 0;            /* 100% = fully unsung */
+    background-repeat: no-repeat;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    white-space: pre;                       /* keep trailing spaces between syllables */
+    transition: background-position 60ms linear;
+  }
+  .next .syl { background-image: none; color: var(--muted); transition: none; }
+
+  footer {
+    background: var(--panel); border-top: 1px solid var(--border);
+    padding: 14px 18px; display: flex; align-items: center; gap: 14px;
+  }
+  footer button { min-width: 78px; }
+  #seek { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  #time { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; white-space: nowrap; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>🎤 Karaoke</h1>
+    <div class="ctrl">
+      <label for="sfFile">SoundFont (.sf2/.sf3)</label>
+      <input type="file" id="sfFile" accept=".sf2,.sf3" onchange="onSoundFont(event)">
+    </div>
+    <div class="ctrl">
+      <label for="midiFile">Song (.kar/.mid)</label>
+      <input type="file" id="midiFile" accept=".kar,.mid,.midi" onchange="onMidiFile(event)">
+    </div>
+    <div class="ctrl">
+      <label for="encoding">Encoding</label>
+      <select id="encoding" onchange="onEncodingChange()">
+        <option value="auto" selected>Auto-detect</option>
+        <option value="windows-1252">Windows-1252</option>
+        <option value="utf-8">UTF-8</option>
+        <option value="iso-8859-1">ISO-8859-1 (Latin-1)</option>
+        <option value="shift_jis">Shift-JIS</option>
+        <option value="big5">Big5</option>
+        <option value="euc-kr">EUC-KR</option>
+      </select>
+    </div>
+  </header>
+
+  <main>
+    <details id="customPanel">
+      <summary>✏️ Replace lyrics with my own</summary>
+      <div class="custom-body">
+        <p class="hint">
+          One line here = one line of the song (in order). Words are spread evenly
+          across each original line's time span. Blank lines are skipped. Click
+          <em>Load original</em> to start from the existing lyrics, edit, then
+          <em>Apply</em>. Non-Latin text is fine — the export is saved as UTF-8.
+        </p>
+        <textarea id="customLyrics" rows="8" spellcheck="false"
+                  placeholder="Type your replacement lyrics, one song-line per line…"></textarea>
+        <div class="custom-row">
+          <span id="customInfo" class="hint"></span>
+          <span style="flex:1"></span>
+          <button onclick="onLoadOriginal()">Load original</button>
+          <button onclick="onApplyCustom()">Apply</button>
+          <button onclick="onResetLyrics()">Reset to original</button>
+          <button class="primary" onclick="onExportKar()">⬇ Export .kar</button>
+        </div>
+      </div>
+    </details>
+    <div id="status">Pick a SoundFont and a .kar/.mid file to begin.</div>
+    <div id="lyrics" hidden>
+      <div class="line current" id="lineCurrent"></div>
+      <div class="line next" id="lineNext"></div>
+    </div>
+  </main>
+
+  <footer>
+    <button id="btnPlay" class="primary" onclick="onPlay()" disabled>Play</button>
+    <button id="btnPause" onclick="onPause()" disabled>Pause</button>
+    <button id="btnStop" onclick="onStop()" disabled>Stop</button>
+    <input type="range" id="seek" min="0" max="0" step="0.01" value="0" disabled
+           oninput="onSeekInput()" onpointerdown="seeking=true" onpointerup="onSeekCommit()">
+    <span id="time">0:00 / 0:00</span>
+  </footer>
+
+<script type="module">
+import { WorkletSynthesizer, Sequencer } from "https://esm.sh/spessasynth_lib@4.3.3";
+import { parseMidi, writeMidi } from "https://esm.sh/midi-file@1.2.4";
+
+const PROCESSOR_URL =
+  "https://cdn.jsdelivr.net/npm/spessasynth_lib@4.3.3/dist/spessasynth_processor.min.js";
+
+// ---- State -----------------------------------------------------------------
+let ctx = null, synth = null, seq = null;
+let sfBuffer = null;                 // ArrayBuffer of the soundfont
+let sfLoadedInto = null;             // tracks which buffer is loaded into the synth
+let midiBuffer = null;               // ArrayBuffer of the current song
+let midiName = "";
+let parsed = null;                   // { rawLyrics:[{tick,time,latin1}], duration, tpb, tickToSec }
+let originalLines = [];              // decoded original lines (with ticks) — the timing skeleton
+let customText = null;               // user's replacement lyrics (string) or null
+let lines = [];                      // [{ startTime, startTick, endTick, syls:[{time,tick,end,text}] }]
+let allSyls = [];                    // flattened, time-ordered (for end times)
+let shownLineIdx = -2;               // currently rendered line index
+let curSpans = [];                   // [{ syl, el }] for the current line
+let rafId = null;
+window.seeking = false;
+
+const $ = id => document.getElementById(id);
+const statusEl = $("status"), lyricsEl = $("lyrics");
+const lineCurEl = $("lineCurrent"), lineNextEl = $("lineNext");
+const seekEl = $("seek"), timeEl = $("time");
+const btnPlay = $("btnPlay"), btnPause = $("btnPause"), btnStop = $("btnStop");
+
+function setStatus(msg) { statusEl.textContent = msg; }
+
+// ---- File pickers ----------------------------------------------------------
+window.onSoundFont = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  sfBuffer = await f.arrayBuffer();
+  setStatus(`SoundFont "${f.name}" loaded (${(sfBuffer.byteLength/1048576).toFixed(1)} MB).`);
+  // If a synth already exists, swap the bank in now.
+  if (synth) { try { await loadSoundBank(); } catch (err) { setStatus("SoundFont error: " + err.message); } }
+  refreshButtons();
+};
+
+window.onMidiFile = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  midiBuffer = await f.arrayBuffer();
+  midiName = f.name;
+  customText = null;                 // start fresh for each new song
+  try {
+    parsed = extractLyrics(midiBuffer);
+    rebuildLines();
+    const enc = $("encoding").value === "auto" ? `auto → ${activeEncoding()}` : $("encoding").value;
+    setStatus(`Song "${f.name}" loaded — ${allSyls.length} lyric syllable(s), encoding: ${enc}.`
+      + (allSyls.length ? "" : " (No lyrics in this file; playback only.)"));
+  } catch (err) {
+    parsed = null; lines = []; allSyls = []; originalLines = [];
+    setStatus("Could not parse lyrics: " + err.message + " (playback may still work).");
+  }
+  updateCustomInfo();
+  refreshButtons();
+};
+
+window.onEncodingChange = () => { if (parsed) { rebuildLines(); resetLyricView(); updateCustomInfo(); } };
+
+// ---- Custom lyrics ---------------------------------------------------------
+function updateCustomInfo() {
+  const el = $("customInfo");
+  if (!el) return;
+  if (!parsed) { el.textContent = ""; return; }
+  const n = originalLines.length;
+  el.textContent = n ? `Original has ${n} line(s)${customText != null ? " · custom applied" : ""}`
+                     : "This file has no timed lyrics to remap.";
+}
+
+window.onLoadOriginal = () => {
+  if (!parsed) { setStatus("Load a song first."); return; }
+  $("customLyrics").value = originalLines.map(l => l.syls.map(s => s.text).join("")).join("\n");
+};
+
+window.onApplyCustom = () => {
+  if (!parsed) { setStatus("Load a song first."); return; }
+  if (!originalLines.length) { setStatus("This file has no timed lyrics to map onto."); return; }
+  customText = $("customLyrics").value;
+  rebuildLines();
+  resetLyricView();
+  updateCustomInfo();
+  setStatus(`Custom lyrics applied (${lines.length} line(s)).`);
+};
+
+window.onResetLyrics = () => {
+  customText = null;
+  if (parsed) { rebuildLines(); resetLyricView(); }
+  updateCustomInfo();
+  setStatus("Reverted to the file's original lyrics.");
+};
+
+// Encode a JS string to a Latin1 "carrier" string whose char codes ARE the
+// UTF-8 bytes, so midi-file's writer emits valid UTF-8 in the .kar.
+function utf8Carrier(s) {
+  const bytes = new TextEncoder().encode(s);
+  let out = "";
+  for (const b of bytes) out += String.fromCharCode(b);
+  return out;
+}
+
+// Rewrite the song's lyric events to the currently-displayed lines and download
+// it as a new .kar. Re-parses from the original buffer each time (no double-add).
+window.onExportKar = () => {
+  if (!midiBuffer) { setStatus("Load a song first."); return; }
+  if (!lines.length) { setStatus("No lyrics to export."); return; }
+  try {
+    const midi = parseMidi(new Uint8Array(midiBuffer));
+
+    // 1. Strip existing lyric-bearing meta events, re-threading deltaTime so
+    //    the kept events stay at their original ticks.
+    for (const track of midi.tracks) {
+      const out = [];
+      let carry = 0;
+      for (const ev of track) {
+        if (ev.type === "lyrics" || ev.type === "text") { carry += ev.deltaTime; continue; }
+        out.push(Object.assign({}, ev, { deltaTime: ev.deltaTime + carry }));
+        carry = 0;
+      }
+      track.length = 0; out.forEach(e => track.push(e));
+    }
+
+    // 2. Build a fresh "Words" track from the displayed lines. Mark line starts
+    //    with "\" (first line / paragraph) or "/" (subsequent lines) so any KAR
+    //    player — including this one — re-derives the line breaks.
+    const events = [];
+    lines.forEach((line, li) => {
+      line.syls.forEach((syl, si) => {
+        const marker = si === 0 ? (li === 0 ? "\\" : "/") : "";
+        events.push({ tick: syl.tick, text: marker + syl.text });
+      });
+    });
+    events.sort((a, b) => a.tick - b.tick);
+
+    const newTrack = [{ deltaTime: 0, meta: true, type: "trackName", text: "Words" }];
+    let prev = 0;
+    for (const e of events) {
+      newTrack.push({ deltaTime: e.tick - prev, meta: true, type: "lyrics", text: utf8Carrier(e.text) });
+      prev = e.tick;
+    }
+    newTrack.push({ deltaTime: 0, meta: true, type: "endOfTrack" });
+    midi.tracks.push(newTrack);
+    if (midi.header.format === 0) midi.header.format = 1;   // multi-track now
+
+    // 3. Serialize and download.
+    const bytes = writeMidi(midi);
+    const blob = new Blob([new Uint8Array(bytes)], { type: "audio/midi" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = midiName.replace(/\.(kar|midi?|MID|KAR)$/i, "") + "-custom.kar";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatus(`Exported "${a.download}" with ${events.length} lyric event(s).`);
+  } catch (err) {
+    setStatus("Export failed: " + err.message);
+    console.error(err);
+  }
+};
+
+function refreshButtons() {
+  const ready = sfBuffer && midiBuffer;
+  btnPlay.disabled = !ready;
+}
+
+// ===========================================================================
+//  MIDI lyric + tempo extraction (via midi-file)
+// ===========================================================================
+//
+// midi-file decodes meta-text with String.fromCharCode (one char per byte),
+// which is LOSSLESS: charCodeAt(i) & 0xFF recovers the original byte. We keep
+// those raw Latin1 strings and re-decode them with the user-chosen encoding.
+function extractLyrics(arrayBuffer) {
+  const midi = parseMidi(new Uint8Array(arrayBuffer));
+  const tpb = (midi.header && midi.header.ticksPerBeat) ? midi.header.ticksPerBeat : 480;
+
+  // Pass 1: gather tempo changes (absolute ticks) and raw lyric/text events.
+  const tempos = [{ tick: 0, mpqn: 500000 }];     // default 120 BPM
+  const lyricEvents = [];                         // type 0x05
+  const textEvents = [];                          // type 0x01
+  let maxTick = 0;
+
+  for (const track of midi.tracks) {
+    let abs = 0;
+    for (const ev of track) {
+      abs += ev.deltaTime;
+      if (ev.type === "setTempo") {
+        tempos.push({ tick: abs, mpqn: ev.microsecondsPerBeat });
+      } else if (ev.type === "lyrics") {
+        lyricEvents.push({ tick: abs, latin1: ev.text || "" });
+      } else if (ev.type === "text") {
+        textEvents.push({ tick: abs, latin1: ev.text || "" });
+      }
+      if (abs > maxTick) maxTick = abs;
+    }
+  }
+
+  // Prefer dedicated Lyric events; fall back to Text events if none exist.
+  let raw = lyricEvents.length ? lyricEvents : textEvents;
+  raw.sort((a, b) => a.tick - b.tick);
+
+  // Build the tempo timeline and a tick->seconds converter.
+  tempos.sort((a, b) => a.tick - b.tick);
+  const cum = [0];
+  for (let i = 1; i < tempos.length; i++) {
+    const dt = tempos[i].tick - tempos[i - 1].tick;
+    cum[i] = cum[i - 1] + dt * (tempos[i - 1].mpqn / 1e6) / tpb;
+  }
+  const tickToSec = (tick) => {
+    let i = tempos.length - 1;
+    while (i > 0 && tempos[i].tick > tick) i--;
+    return cum[i] + (tick - tempos[i].tick) * (tempos[i].mpqn / 1e6) / tpb;
+  };
+
+  return {
+    rawLyrics: raw.map(r => ({ tick: r.tick, time: tickToSec(r.tick), latin1: r.latin1 })),
+    duration: tickToSec(maxTick),
+    tpb,
+    tickToSec,
+  };
+}
+
+// Latin1 carrier string -> the original raw bytes.
+function latin1Bytes(str) {
+  const b = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) b[i] = str.charCodeAt(i) & 0xff;
+  return b;
+}
+
+// Guess the lyric encoding: valid UTF-8 (incl. our own exports) -> "utf-8",
+// otherwise assume legacy "windows-1252". Other encodings (Shift-JIS, etc.)
+// fail the UTF-8 check and fall back to 1252 — switch the dropdown manually.
+function detectEncoding() {
+  let total = 0;
+  for (const ev of parsed.rawLyrics) total += ev.latin1.length;
+  const buf = new Uint8Array(total);
+  let o = 0;
+  for (const ev of parsed.rawLyrics) { const b = latin1Bytes(ev.latin1); buf.set(b, o); o += b.length; }
+  let high = false;
+  for (const x of buf) { if (x >= 0x80) { high = true; break; } }
+  if (!high) return "utf-8";                    // pure ASCII — either works
+  try { new TextDecoder("utf-8", { fatal: true }).decode(buf); return "utf-8"; }
+  catch { return "windows-1252"; }
+}
+
+// Resolve the dropdown choice ("auto" -> a concrete encoding).
+function activeEncoding() {
+  const sel = $("encoding").value;
+  return sel === "auto" ? detectEncoding() : sel;
+}
+
+// Recover original bytes from a lossless Latin1 string, then decode.
+function decodeLatin1(str, encoding) {
+  try {
+    return new TextDecoder(encoding, { fatal: false }).decode(latin1Bytes(str));
+  } catch {
+    return str; // unknown encoding label -> fall back to Latin1 passthrough
+  }
+}
+
+// Build the original lines (the timing skeleton) from the file's lyric events,
+// honoring KAR break markers + the chosen encoding. Each line/syllable keeps
+// its MIDI tick so we can re-time custom lyrics and export later.
+function buildOriginalLines() {
+  const encoding = activeEncoding();
+  originalLines = [];
+  let cur = null;
+  let pendingBreak = true;            // force a line before the first syllable
+
+  const BREAKS = "/\\\r\n";
+  for (const ev of parsed.rawLyrics) {
+    let text = decodeLatin1(ev.latin1, encoding);
+
+    // Skip KAR metadata lines (@T title, @L lang, @KMIDI..., @V, @I, ...).
+    if (text.trimStart().startsWith("@")) continue;
+
+    // Leading break markers begin a new line.
+    while (text.length && BREAKS.includes(text[0])) { pendingBreak = true; text = text.slice(1); }
+    // Trailing break markers begin a new line for the *next* syllable.
+    let trailingBreak = false;
+    while (text.length && BREAKS.includes(text[text.length - 1])) { trailingBreak = true; text = text.slice(0, -1); }
+
+    if (pendingBreak) { cur = { syls: [] }; originalLines.push(cur); pendingBreak = false; }
+    if (text.length) cur.syls.push({ time: ev.time, tick: ev.tick, text });
+    if (trailingBreak) pendingBreak = true;
+  }
+
+  // Drop empty lines; record each line's tick span (start..next line start).
+  originalLines = originalLines.filter(l => l.syls.length);
+  for (let i = 0; i < originalLines.length; i++) {
+    const l = originalLines[i];
+    l.startTick = l.syls[0].tick;
+    l.startTime = l.syls[0].time;
+    const lastTick = l.syls[l.syls.length - 1].tick;
+    const nextStart = originalLines[i + 1] ? originalLines[i + 1].startTick : null;
+    // End of line = next line's start, or (for the last line) a beat past the last syllable.
+    l.endTick = nextStart != null ? nextStart : lastTick + parsed.tpb;
+  }
+}
+
+// Decide what to display: original lyrics, or the user's custom replacement.
+function rebuildLines() {
+  buildOriginalLines();
+  lines = (customText != null) ? remapCustom(customText) : originalLines.map(cloneLine);
+  finalizeLines(lines);
+}
+
+function cloneLine(l) {
+  return { startTick: l.startTick, endTick: l.endTick, startTime: l.startTime,
+           syls: l.syls.map(s => ({ time: s.time, tick: s.tick, text: s.text })) };
+}
+
+// LINE-LEVEL remap: one user line per original line. Each user line's words are
+// anchored to the ORIGINAL syllable onset times of that line (where the notes
+// actually fall) — not spread uniformly — so alignment tracks the music. If the
+// word count equals the original syllable count, it's an exact 1:1 match.
+function remapCustom(text) {
+  const userLines = text.replace(/\r/g, "").split("\n");
+  const out = [];
+  for (let i = 0; i < originalLines.length; i++) {
+    const orig = originalLines[i];
+    const raw = (userLines[i] ?? "").trim();
+    if (!raw) continue;                         // blank user line -> drop this line
+    const words = raw.split(/\s+/);
+
+    // Anchors = the line's original syllable ticks, plus the line end as a final
+    // boundary. Interpolating across these places words at real note onsets.
+    const anchors = orig.syls.map(s => s.tick);
+    anchors.push(orig.endTick);
+    const m = anchors.length - 1;               // number of intervals
+    const N = words.length;
+
+    const syls = words.map((w, j) => {
+      const a = (j * m) / N;                     // fractional anchor position
+      const lo = Math.min(Math.floor(a), m - 1);
+      const tick = Math.round(anchors[lo] + (anchors[lo + 1] - anchors[lo]) * (a - lo));
+      // keep a trailing space so words don't run together in the wipe
+      return { tick, time: parsed.tickToSec(tick), text: (j < N - 1) ? w + " " : w };
+    });
+    out.push({ startTick: orig.startTick, endTick: orig.endTick,
+               startTime: syls[0].time, syls });
+  }
+  return out;
+}
+
+// Flatten to allSyls (time-ordered) and compute each syllable's wipe end time.
+function finalizeLines(linesArr) {
+  allSyls = [];
+  for (const l of linesArr) { l.startTime = l.syls[0].time; for (const s of l.syls) allSyls.push(s); }
+  allSyls.sort((a, b) => a.time - b.time);
+  for (let i = 0; i < allSyls.length; i++) {
+    const next = allSyls[i + 1];
+    allSyls[i].end = next ? Math.max(next.time, allSyls[i].time + 0.05)
+                          : allSyls[i].time + 0.5;
+  }
+}
+
+// ===========================================================================
+//  Audio engine (spessasynth)
+// ===========================================================================
+async function ensureEngine() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    await ctx.audioWorklet.addModule(PROCESSOR_URL);
+    synth = new WorkletSynthesizer(ctx);
+    try { synth.connect(ctx.destination); } catch { /* some builds auto-connect */ }
+  }
+  if (ctx.state === "suspended") await ctx.resume();
+  await loadSoundBank();
+}
+
+async function loadSoundBank() {
+  if (!synth || !sfBuffer || sfLoadedInto === sfBuffer) return;
+  // addSoundBank consumes the buffer; pass a copy so re-loads keep working.
+  await synth.soundBankManager.addSoundBank(sfBuffer.slice(0), "main");
+  await synth.isReady;
+  sfLoadedInto = sfBuffer;
+}
+
+async function ensureSong() {
+  await ensureEngine();
+  if (!seq) {
+    seq = new Sequencer(synth, { skipToFirstNoteOn: false });
+  }
+  if (seq._loadedName !== midiName) {
+    seq.loadNewSongList([{ binary: midiBuffer.slice(0), fileName: midiName }]);
+    seq._loadedName = midiName;
+    try { seq.pause(); } catch {}     // start paused; user presses Play
+    seq.currentTime = 0;
+    // Prefer the engine's own duration once known; fall back to parsed value.
+    setupSeek();
+  }
+}
+
+function setupSeek() {
+  const dur = (seq && seq.duration) || (parsed && parsed.duration) || 0;
+  seekEl.max = dur || 0;
+  seekEl.disabled = !dur;
+  lyricsEl.hidden = false;
+}
+
+// ===========================================================================
+//  Transport controls
+// ===========================================================================
+window.onPlay = async () => {
+  try {
+    setStatus("Starting audio…");
+    await ensureSong();
+    seq.play();
+    setStatus("");
+    btnPause.disabled = false; btnStop.disabled = false;
+    startLoop();
+  } catch (err) {
+    setStatus("Playback error: " + err.message);
+    console.error(err);
+  }
+};
+
+window.onPause = () => {
+  if (!seq) return;
+  if (seq.paused) { seq.play(); btnPause.textContent = "Pause"; }
+  else { seq.pause(); btnPause.textContent = "Resume"; }
+};
+
+window.onStop = () => {
+  if (!seq) return;
+  seq.pause();
+  seq.currentTime = 0;
+  btnPause.textContent = "Pause";
+  btnPause.disabled = true; btnStop.disabled = true;
+  updateClock(0);
+  resetLyricView();
+};
+
+window.onSeekInput = () => { timeEl.textContent = fmt(+seekEl.value) + " / " + fmt(+seekEl.max); };
+window.onSeekCommit = () => {
+  window.seeking = false;
+  if (seq) { seq.currentTime = +seekEl.value; }   // lyrics re-sync via the rAF loop
+};
+
+// ===========================================================================
+//  Render / sync loop (driven by seq.currentTime via requestAnimationFrame)
+// ===========================================================================
+function startLoop() { if (!rafId) rafId = requestAnimationFrame(frame); }
+
+function frame() {
+  rafId = requestAnimationFrame(frame);
+  if (!seq) return;
+  const t = seq.currentTime;
+  updateClock(t);
+
+  // Advance the displayed line when needed.
+  const idx = currentLineIndex(t);
+  if (idx !== shownLineIdx) { renderLines(idx); shownLineIdx = idx; }
+
+  // Wipe the syllables of the current line.
+  for (const { syl, el } of curSpans) {
+    const span = syl.end - syl.time;
+    let p = span > 0 ? (t - syl.time) / span : (t >= syl.time ? 1 : 0);
+    p = p < 0 ? 0 : p > 1 ? 1 : p;
+    el.style.backgroundPosition = `${(1 - p) * 100}% 0`;
+  }
+
+  if (seq.paused) { btnPause.textContent = "Resume"; }
+}
+
+function currentLineIndex(t) {
+  if (!lines.length) return -1;
+  let idx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startTime <= t) idx = i; else break;
+  }
+  return idx;          // -1 means we're before the first line (pre-roll)
+}
+
+function renderLines(idx) {
+  curSpans = [];
+  // Current line (idx; if -1, current pane is blank and line 0 previews below).
+  const cur = idx >= 0 ? lines[idx] : null;
+  const nxt = lines[idx + 1] || null;
+
+  lineCurEl.innerHTML = "";
+  if (cur) {
+    for (const syl of cur.syls) {
+      const span = document.createElement("span");
+      span.className = "syl";
+      span.textContent = syl.text;
+      lineCurEl.appendChild(span);
+      curSpans.push({ syl, el: span });
+    }
+  } else if (!lines.length) {
+    lineCurEl.textContent = midiBuffer ? "♪ (no lyrics in this file)" : "";
+  }
+
+  lineNextEl.textContent = nxt ? nxt.syls.map(s => s.text).join("") : "";
+}
+
+function resetLyricView() {
+  shownLineIdx = -2;
+  renderLines(currentLineIndex(seq ? seq.currentTime : 0));
+  shownLineIdx = currentLineIndex(seq ? seq.currentTime : 0);
+}
+
+function updateClock(t) {
+  const dur = (seq && seq.duration) || +seekEl.max || 0;
+  if (!window.seeking) {
+    seekEl.value = t;
+    if (dur && +seekEl.max !== dur) seekEl.max = dur;
+    timeEl.textContent = fmt(t) + " / " + fmt(dur);
+  }
+}
+
+function fmt(s) {
+  s = Math.max(0, Math.floor(s || 0));
+  const m = Math.floor(s / 60);
+  return m + ":" + String(s % 60).padStart(2, "0");
+}
+</script>
+</body>
+</html>
